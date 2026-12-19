@@ -1,0 +1,265 @@
+# Decompiled with PyLingual (https://pylingual.io)
+# Internal filename: 'win_input.py'
+# Bytecode version: 3.12.0rc2 (3531)
+# Source timestamp: 1970-01-01 00:00:00 UTC (0)
+
+from translations import source as ui_source
+import ctypes as C
+from ctypes import wintypes as W
+import threading
+import time
+from collections import deque
+U = C.WinDLL('user32', use_last_error=True)
+K = C.WinDLL('kernel32', use_last_error=True)
+G = C.WinDLL('gdi32', use_last_error=True)
+ULONG_PTR = W.WPARAM
+LRESULT = C.c_ssize_t
+HOOKPROC = C.WINFUNCTYPE(LRESULT, C.c_int, W.WPARAM, W.LPARAM)
+class MOUSEINPUT(C.Structure):
+    _fields_ = [('dx', W.LONG), ('dy', W.LONG), ('mouseData', W.DWORD), ('dwFlags', W.DWORD), ('time', W.DWORD), ('dwExtraInfo', ULONG_PTR)]
+class KEYBDINPUT(C.Structure):
+    _fields_ = [('wVk', W.WORD), ('wScan', W.WORD), ('dwFlags', W.DWORD), ('time', W.DWORD), ('dwExtraInfo', ULONG_PTR)]
+class INPUTUNION(C.Union):
+    _fields_ = [('mi', MOUSEINPUT), ('ki', KEYBDINPUT)]
+class INPUT(C.Structure):
+    _anonymous_ = ('value',)
+    _fields_ = [('type', W.DWORD), ('value', INPUTUNION)]
+class KBDLL(C.Structure):
+    _fields_ = [('vkCode', W.DWORD), ('scanCode', W.DWORD), ('flags', W.DWORD), ('time', W.DWORD), ('extra', ULONG_PTR)]
+class MSLL(C.Structure):
+    _fields_ = [('pt', W.POINT), ('mouseData', W.DWORD), ('flags', W.DWORD), ('time', W.DWORD), ('extra', ULONG_PTR)]
+class PROCESSENTRY32(C.Structure):
+    _fields_ = [('dwSize', W.DWORD), ('cntUsage', W.DWORD), ('th32ProcessID', W.DWORD), ('th32DefaultHeapID', C.c_size_t), ('th32ModuleID', W.DWORD), ('cntThreads', W.DWORD), ('th32ParentProcessID', W.DWORD), ('pcPriClassBase', W.LONG), ('dwFlags', W.DWORD), ('szExeFile', W.WCHAR * 260)]
+U.SendInput.argtypes = [W.UINT, C.POINTER(INPUT), C.c_int]
+U.SendInput.restype = W.UINT
+U.MapVirtualKeyW.argtypes = [W.UINT, W.UINT]
+U.MapVirtualKeyW.restype = W.UINT
+U.SetWindowsHookExW.argtypes = [C.c_int, HOOKPROC, W.HINSTANCE, W.DWORD]
+U.SetWindowsHookExW.restype = W.HANDLE
+U.CallNextHookEx.argtypes = [W.HANDLE, C.c_int, W.WPARAM, W.LPARAM]
+U.CallNextHookEx.restype = LRESULT
+U.UnhookWindowsHookEx.argtypes = [W.HANDLE]
+U.GetMessageW.argtypes = [C.POINTER(W.MSG), W.HWND, W.UINT, W.UINT]
+U.GetMessageW.restype = W.BOOL
+U.PeekMessageW.argtypes = [C.POINTER(W.MSG), W.HWND, W.UINT, W.UINT, W.UINT]
+U.TranslateMessage.argtypes = [C.POINTER(W.MSG)]
+U.DispatchMessageW.argtypes = [C.POINTER(W.MSG)]
+U.DispatchMessageW.restype = LRESULT
+U.PostThreadMessageW.argtypes = [W.DWORD, W.UINT, W.WPARAM, W.LPARAM]
+U.GetForegroundWindow.restype = W.HWND
+U.GetWindowThreadProcessId.argtypes = [W.HWND, C.POINTER(W.DWORD)]
+K.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+K.OpenProcess.restype = W.HANDLE
+K.QueryFullProcessImageNameW.argtypes = [W.HANDLE, W.DWORD, W.LPWSTR, C.POINTER(W.DWORD)]
+K.CloseHandle.argtypes = [W.HANDLE]
+K.CreateToolhelp32Snapshot.argtypes = [W.DWORD, W.DWORD]
+K.CreateToolhelp32Snapshot.restype = W.HANDLE
+K.Process32FirstW.argtypes = [W.HANDLE, C.POINTER(PROCESSENTRY32)]
+K.Process32NextW.argtypes = [W.HANDLE, C.POINTER(PROCESSENTRY32)]
+K.GetModuleHandleW.argtypes = [W.LPCWSTR]
+K.GetModuleHandleW.restype = W.HMODULE
+U.GetDC.argtypes = [W.HWND]
+U.GetDC.restype = W.HDC
+U.ReleaseDC.argtypes = [W.HWND, W.HDC]
+G.GetPixel.argtypes = [W.HDC, C.c_int, C.c_int]
+G.GetPixel.restype = W.DWORD
+def game_running():
+    # irreducible cflow, using cdg fallback
+    # ***<module>.game_running: Failure: Different control flow
+    snapshot = K.CreateToolhelp32Snapshot(2, 0)
+    if snapshot == C.c_void_p((-1)).value:
+        return False
+    entry = PROCESSENTRY32()
+    entry.dwSize = C.sizeof(entry)
+    found = K.Process32FirstW(snapshot, C.byref(entry))
+    while found:
+        if entry.szExeFile.lower() == 'robloxplayerbeta.exe':
+            K.CloseHandle(snapshot)
+            found = K.Process32NextW(snapshot, C.byref(entry))
+def game_foreground():
+    pid = W.DWORD()
+    U.GetWindowThreadProcessId(U.GetForegroundWindow(), C.byref(pid))
+    handle = K.OpenProcess(4096, False, pid.value)
+    if not handle:
+        return False
+    else:
+        try:
+            size = W.DWORD(2048)
+            path = C.create_unicode_buffer(2048)
+            return bool(K.QueryFullProcessImageNameW(handle, 0, path, C.byref(size))) and path.value.lower().endswith('\\robloxplayerbeta.exe')
+        finally:
+            K.CloseHandle(handle)
+def input_locked(method):
+    def invoke(self, *args, **kwargs):
+        lock = getattr(self, 'input_lock', None)
+        if lock is None:
+            return method(self, *args, **kwargs)
+        else:
+            with lock:
+                return method(self, *args, **kwargs)
+    return invoke
+class NativeInput:
+    def __init__(self):
+        self.pressed = set()
+        self.input_lock = threading.RLock()
+        self.closed = False
+        self.timer = C.WinDLL('winmm')
+        self.timer.timeBeginPeriod(1)
+    @input_locked
+    def close(self):
+        if getattr(self, 'closed', False):
+            return
+        else:
+            for kind, key in tuple(getattr(self, 'pressed', ())):
+                try:
+                    self.send(kind, key, False)
+                except OSError:
+                    pass
+            self.closed = True
+            self.timer.timeEndPeriod(1)
+    @input_locked
+    def move_relative(self, dx, dy):
+        """Deliver mouse motion to games that capture/recenter the cursor."""
+        if getattr(self, 'closed', False):
+            raise OSError(ui_source('the_entrance_is_closed'))
+        else:
+            dx, dy = (int(dx), int(dy))
+            if not dx and (not dy):
+                return
+            else:
+                packet = INPUT()
+                packet.mi = MOUSEINPUT(dx, dy, 0, 1, 0, 1346912588)
+                if U.SendInput(1, C.byref(packet), C.sizeof(INPUT)) != 1:
+                    raise OSError(ui_source('windows_blocked_mouse_movement_check_roblox_and_app_permissions'))
+    @input_locked
+    def send(self, kind, key, down):
+        if down and getattr(self, 'closed', False):
+            raise OSError(ui_source('the_entrance_is_closed'))
+        else:
+            packet = INPUT()
+            if kind == 1:
+                packet.type = 1
+                scan = U.MapVirtualKeyW(key, 0)
+                if not scan:
+                    raise ValueError(ui_source('key_without_keyboard_code') + str(key))
+                else:
+                    extended = key in [91, 92, 37, 39, 38, 40, 45, 46, 36, 35, 33, 34, 224, 163]
+                    flags = 8 | (0 if down else 2) | (1 if extended else 0)
+                    packet.ki = KEYBDINPUT(0, scan, flags, 0, 1346912588)
+            else:
+                flags = {1: (2, 4), 4: (8, 16), 16: (32, 64), 64: (128, 256), 256: (128, 256)}
+                if key not in flags:
+                    raise ValueError(ui_source('unsupported_button') + str(key))
+                else:
+                    packet.mi = MOUSEINPUT(0, 0, 1 if key == 64 else 2 if key == 256 else 0, flags[key][0 if down else 1], 0, 1346912588)
+            if U.SendInput(1, C.byref(packet), C.sizeof(INPUT)) != 1:
+                raise OSError(ui_source('windows_blocked_entry_check_roblox_and_app_permissions'))
+            else:
+                pressed = getattr(self, 'pressed', None)
+                if pressed is not None:
+                    if down:
+                        pressed.add((kind, key))
+                    else:
+                        pressed.discard((kind, key))
+    def pixel(self, x, y):
+        dc = U.GetDC(None)
+        try:
+            value = G.GetPixel(dc, x, y)
+            return None if value == 4294967295 else (value & 255, value >> 8 & 255, value >> 16 & 255)
+        finally:
+            U.ReleaseDC(None, dc)
+class PhysicalHooks:
+    def __init__(self, callback):
+        self.callback = callback
+        self.ready = threading.Event()
+        self.error = None
+        self.thread_id = 0
+        self.condition = threading.Condition()
+        self.pending = deque()
+        self.urgent = deque()
+        self.closing = False
+        self.dispatch_error = None
+        self.dispatcher = threading.Thread(target=self._dispatch, daemon=True)
+        self.dispatcher.start()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        if not self.ready.wait(3):
+            self.close()
+            raise RuntimeError(ui_source('failed_to_start_key_control'))
+        else:
+            if self.error:
+                self.close()
+                raise self.error
+    def _enqueue(self, kind, key, down):
+        with self.condition:
+            if self.closing:
+                return
+            else:
+                destination = self.urgent if kind == 1 and key == 119 and down else self.pending
+                destination.append((kind, key, down, time.monotonic()))
+                self.condition.notify()
+    def _dispatch(self):
+        # ***<module>.PhysicalHooks._dispatch: Failure: Compilation Error
+        while True:
+            with self.condition:
+                self.condition.wait_for(lambda /: self.closing or self.urgent or self.pending)
+                if self.closing:
+                    return
+                else:
+                    kind, key, down, at = (self.urgent if self.urgent else self.pending).popleft()
+            if down and key != 119 and (time.monotonic() - at > 0.5):
+                        continue
+            try:
+                self.callback(kind, key, down)
+            except Exception as exc:
+                self.dispatch_error = exc
+    def _run(self):
+        def keyboard(code, msg, ptr):
+            if code >= 0:
+                data = C.cast(ptr, C.POINTER(KBDLL)).contents
+                if not data.flags & 16 and msg in [256, 260, 257, 261]:
+                        self._enqueue(1, data.vkCode, msg in (256, 260))
+            return U.CallNextHookEx(None, code, msg, ptr)
+        def mouse(code, msg, ptr):
+            if code >= 0:
+                data = C.cast(ptr, C.POINTER(MSLL)).contents
+                if not data.flags & 1:
+                    events = {513: (1, True), 514: (1, False), 516: (4, True), 517: (4, False), 519: (16, True), 520: (16, False)}
+                    if msg in events:
+                        key, down = events[msg]
+                        self._enqueue(0, key, down)
+                    else:
+                        if msg in (523, 524):
+                            self._enqueue(0, 64 if data.mouseData >> 16 == 1 else 256, msg == 523)
+            return U.CallNextHookEx(None, code, msg, ptr)
+        self.kb_proc, self.ms_proc = (HOOKPROC(keyboard), HOOKPROC(mouse))
+        self.thread_id = K.GetCurrentThreadId()
+        module = K.GetModuleHandleW(None)
+        kb = U.SetWindowsHookExW(13, self.kb_proc, module, 0)
+        ms = U.SetWindowsHookExW(14, self.ms_proc, module, 0)
+        message = W.MSG()
+        U.PeekMessageW(C.byref(message), None, 0, 0, 0)
+        if not kb or not ms:
+            self.error = C.WinError(C.get_last_error())
+        self.ready.set()
+        try:
+            if not self.error and (not self.closing):
+                    while U.GetMessageW(C.byref(message), None, 0, 0) > 0:
+                        U.TranslateMessage(C.byref(message))
+                        U.DispatchMessageW(C.byref(message))
+        finally:
+            if kb:
+                U.UnhookWindowsHookEx(kb)
+            if ms:
+                U.UnhookWindowsHookEx(ms)
+    def close(self):
+        with self.condition:
+            self.closing = True
+            self.pending.clear()
+            self.urgent.clear()
+            self.condition.notify_all()
+        U.PostThreadMessageW(self.thread_id, 18, 0, 0)
+        if self.thread is not threading.current_thread():
+            self.thread.join(2)
+        if self.dispatcher is not threading.current_thread():
+            self.dispatcher.join(2)

@@ -1,0 +1,341 @@
+# Decompiled with PyLingual (https://pylingual.io)
+# Internal filename: 'live_flags.py'
+# Bytecode version: 3.12.0rc2 (3531)
+# Source timestamp: 1970-01-01 00:00:00 UTC (0)
+
+"""One-shot typed flag writes, exact-build gated, with close-time restore.\n\nUses only documented Windows read/write APIs. Does not alter page protections,\ninject executable code, or write configuration files. Offset headers are parsed\nas data, never executed. Only validated inline MSVC strings can be changed.\n"""
+from translations import source as ui_source
+import ctypes as C
+from ctypes import wintypes as W
+import json
+from pathlib import Path
+import re
+import struct
+import threading
+import urllib.request
+PREFIXES = ('DFString', 'SFString', 'FString', 'SFFlag', 'DFFlag', 'FFlag', 'DFInt', 'SFInt', 'FInt', 'DFLog', 'FLog')
+SOURCES = ('https://rbxoffsets.com/api/v1/windows/fflags/{version}/hpp', 'https://offsets.imtheo.lol/FFlags.hpp', 'https://raw.githubusercontent.com/4anti/Roblox-Fastflag-Manager/main/data/FFlags.hpp')
+def parse_offsets(text):
+    version = re.search('ClientVersion\\s*=\\s*\"(version-[0-9a-fA-F]+)\"', text)
+    body = re.search('namespace\\s+FFlags\\s*\\{([^}]+)\\}', text, re.S)
+    if not version or not body:
+        raise ValueError(ui_source('the_flag_table_does_not_identify_a_supported_version'))
+    else:
+        offsets = {name: int(value, 16) for name, value in re.findall('uintptr_t\\s+([A-Za-z_][A-Za-z0-9_]{0,127})\\s*=\\s*0x([0-9a-fA-F]{1,8})', body[1])}
+        if len(offsets) < 500:
+            raise ValueError(ui_source('the_flag_table_is_incomplete'))
+        else:
+            return (version[1].lower(), offsets)
+def load_manifest(path):
+    data = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    if isinstance(data, dict):
+        return [dict(name=name, value=value, type=None, enabled=True) for name, value in data.items()]
+    else:
+        if not isinstance(data, list) or not all((isinstance(row, dict) and isinstance(row.get('name'), str) and ('value' in row) for row in data)):
+            raise ValueError(ui_source('the_json_does_not_contain_a_valid_flag_configuration'))
+        else:
+            return [dict(name=row['name'], value=row['value'], type=row.get('type'), enabled=row.get('enabled', True)) for row in data]
+def flag_kind(name, declared_type=None):
+    prefix = next((p for p in PREFIXES if name.startswith(p)), None)
+    clean = name[len(prefix):] if prefix else name
+    if not re.fullmatch('[A-Za-z_][A-Za-z0-9_]{0,127}', clean):
+        raise ValueError(ui_source('invalid_flag_name'))
+    else:
+        if declared_type is not None:
+            if declared_type not in ['bool', 'int', 'float', 'string', 'log']:
+                raise ValueError(ui_source('declared_type_not_supported'))
+            else:
+                return (clean, declared_type)
+        else:
+            if prefix is None:
+                raise ValueError(ui_source('unknown_flag_type'))
+            else:
+                return (clean, 'string' if prefix.endswith('String') else 'bool' if prefix.endswith('Flag') else 'log' if prefix.endswith('Log') else 'int')
+def inline_string_bytes(value, old):
+    raw = str(value).encode('utf-8')
+    if len(raw) > 15:
+        raise ValueError(ui_source('string_longer_than_15_bytes_not_modified_live'))
+    else:
+        if len(old) != 32:
+            raise ValueError(ui_source('could_not_read_string_object'))
+        else:
+            size, capacity = struct.unpack('<QQ', old[16:32])
+            if capacity != 15 or size > 15 or old[size] != 0:
+                raise ValueError(ui_source('the_string_does_not_use_a_valid_inline_object_is_preserved'))
+            else:
+                old[:size].decode('utf-8', errors='strict')
+                return raw.ljust(16, b'\x00') + struct.pack('<QQ', len(raw), 15)
+def flag_bytes(name, value, declared_type=None):
+    clean, kind = flag_kind(name, declared_type)
+    if kind == 'string':
+        raise ValueError(ui_source('text_requires_changing_internal_objects_does_not_apply_live'))
+    else:
+        if kind == 'bool':
+            if str(value).lower() not in ['true', 'false', '0', '1']:
+                raise ValueError(ui_source('the_value_is_not_boolean'))
+            else:
+                return (clean, bytes([str(value).lower() in ['true', '1']]), 'bool')
+        else:
+            if kind == 'log':
+                n = int(value)
+                if not 0 <= n <= 255:
+                    raise ValueError(ui_source('log_level_is_out_of_range'))
+                else:
+                    return (clean, bytes([n]), 'log')
+            else:
+                if kind == 'float':
+                    import math
+                    number = float(value)
+                    if not math.isfinite(number):
+                        raise ValueError(ui_source('non_finite_float'))
+                    else:
+                        return (clean, struct.pack('<f', number), 'float')
+                else:
+                    return (clean, struct.pack('<i', int(value)), 'int')
+class PROCESSENTRY32(C.Structure):
+    _fields_ = [('dwSize', W.DWORD), ('cntUsage', W.DWORD), ('th32ProcessID', W.DWORD), ('th32DefaultHeapID', C.c_size_t), ('th32ModuleID', W.DWORD), ('cntThreads', W.DWORD), ('th32ParentProcessID', W.DWORD), ('pcPriClassBase', W.LONG), ('dwFlags', W.DWORD), ('szExeFile', W.WCHAR * 260)]
+class MBI(C.Structure):
+    _fields_ = [('BaseAddress', C.c_void_p), ('AllocationBase', C.c_void_p), ('AllocationProtect', W.DWORD), ('PartitionId', W.WORD), ('RegionSize', C.c_size_t), ('State', W.DWORD), ('Protect', W.DWORD), ('Type', W.DWORD)]
+class MODULEINFO(C.Structure):
+    _fields_ = [('base', C.c_void_p), ('size', W.DWORD), ('entry', C.c_void_p)]
+class WindowsTarget:
+    def __init__(self, writable=True):
+        # ***<module>.WindowsTarget.__init__: Failure: Different control flow
+        self.k = C.WinDLL('kernel32', use_last_error=True)
+        self.p = C.WinDLL('psapi', use_last_error=True)
+        self.k.CreateToolhelp32Snapshot.argtypes = [W.DWORD, W.DWORD]
+        self.k.CreateToolhelp32Snapshot.restype = W.HANDLE
+        self.k.Process32FirstW.argtypes = [W.HANDLE, C.POINTER(PROCESSENTRY32)]
+        self.k.Process32NextW.argtypes = [W.HANDLE, C.POINTER(PROCESSENTRY32)]
+        self.k.CloseHandle.argtypes = [W.HANDLE]
+        self.k.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+        self.k.OpenProcess.restype = W.HANDLE
+        self.k.QueryFullProcessImageNameW.argtypes = [W.HANDLE, W.DWORD, W.LPWSTR, C.POINTER(W.DWORD)]
+        self.k.ReadProcessMemory.argtypes = [W.HANDLE, C.c_void_p, C.c_void_p, C.c_size_t, C.POINTER(C.c_size_t)]
+        self.k.WriteProcessMemory.argtypes = [W.HANDLE, C.c_void_p, C.c_void_p, C.c_size_t, C.POINTER(C.c_size_t)]
+        self.k.VirtualQueryEx.argtypes = [W.HANDLE, C.c_void_p, C.POINTER(MBI), C.c_size_t]
+        self.k.VirtualQueryEx.restype = C.c_size_t
+        self.k.GetExitCodeProcess.argtypes = [W.HANDLE, C.POINTER(W.DWORD)]
+        self.p.EnumProcessModules.argtypes = [W.HANDLE, C.POINTER(W.HMODULE), W.DWORD, C.POINTER(W.DWORD)]
+        self.p.GetModuleInformation.argtypes = [W.HANDLE, W.HMODULE, C.POINTER(MODULEINFO), W.DWORD]
+        self.handle = None
+        snap = self.k.CreateToolhelp32Snapshot(2, 0)
+        if snap == C.c_void_p((-1)).value:
+            raise C.WinError(C.get_last_error())
+        try:
+            entry = PROCESSENTRY32()
+            entry.dwSize = C.sizeof(entry)
+            found = []
+            ok = self.k.Process32FirstW(snap, C.byref(entry))
+            while ok:
+                if entry.szExeFile.lower() == 'robloxplayerbeta.exe':
+                    found.append(entry.th32ProcessID)
+                ok = self.k.Process32NextW(snap, C.byref(entry))
+        except:
+            pass
+        self.k.CloseHandle(snap)
+        if len(found) != 1:
+            raise ValueError(ui_source('open_a_single_roblox_window_before_activating_the_flags'))
+        else:
+            self.pid = found[0]
+            access = 1040 | (40 if writable else 0)
+            self.handle = self.k.OpenProcess(access, False, self.pid)
+            if not self.handle:
+                raise OSError(ui_source('windows_denied_access_to_roblox_check_the_permissions_of_both_apps'))
+            else:
+                try:
+                    size = W.DWORD(32768)
+                    buf = C.create_unicode_buffer(size.value)
+                    if not self.k.QueryFullProcessImageNameW(self.handle, 0, buf, C.byref(size)):
+                        raise C.WinError(C.get_last_error())
+                    else:
+                        self.path = Path(buf.value)
+                        self.version = self.path.parent.name.lower()
+                        if not re.fullmatch('version-[0-9a-f]{16}', self.version):
+                            raise ValueError(ui_source('the_version_of_this_roblox_cannot_be_identified'))
+                        else:
+                            modules = (W.HMODULE * 1)()
+                            needed = W.DWORD()
+                            if not self.p.EnumProcessModules(self.handle, modules, C.sizeof(modules), C.byref(needed)):
+                                raise C.WinError(C.get_last_error())
+                            else:
+                                info = MODULEINFO()
+                                if not self.p.GetModuleInformation(self.handle, modules[0], C.byref(info), C.sizeof(info)):
+                                    raise C.WinError(C.get_last_error())
+                                else:
+                                    self.base, self.size = (info.base, info.size)
+                except Exception:
+                    self.close()
+                    raise
+    def alive(self):
+        code = W.DWORD()
+        return bool(self.handle and self.k.GetExitCodeProcess(self.handle, C.byref(code)) and (code.value == 259))
+    def writable(self, address, size):
+        # ***<module>.WindowsTarget.writable: Failure: Compilation Error
+        if not self.base <= address < address + size <= self.base + self.size:
+                return False
+            else:
+                info = MBI()
+                if not self.k.VirtualQueryEx(self.handle, address, C.byref(info), C.sizeof(info)):
+                    return False
+                else:
+                    return info.State == 4096 and info.Type in (16777216, 262144) and (info.Protect in (4, 8)) and (address + size <= info.BaseAddress + info.RegionSize)
+        else:
+            return False
+    def read(self, address, size):
+        buf = C.create_string_buffer(size)
+        done = C.c_size_t()
+        if not self.k.ReadProcessMemory(self.handle, address, buf, size, C.byref(done)) or done.value != size:
+            raise OSError(ui_source('could_not_read_the_flag'))
+        else:
+            return buf.raw
+    def write(self, address, data):
+        if not self.alive() or not self.writable(address, len(data)):
+            raise OSError(ui_source('address_not_available_for_writing'))
+        else:
+            done = C.c_size_t()
+            buf = C.create_string_buffer(data)
+            if not self.k.WriteProcessMemory(self.handle, address, buf, len(data), C.byref(done)) or done.value != len(data):
+                raise OSError(ui_source('roblox_rejected_the_change'))
+            else:
+                if self.read(address, len(data)) != data:
+                    raise OSError(ui_source('the_change_could_not_be_confirmed'))
+    def close(self):
+        if self.handle:
+            self.k.CloseHandle(self.handle)
+            self.handle = None
+class LiveFlags:
+    def __init__(self, assets, target_factory=WindowsTarget):
+        self.assets = Path(assets)
+        self.factory = target_factory
+        self.lock = threading.RLock()
+        self.cancelled = threading.Event()
+        self.thread = None
+        self.target = None
+        self.originals = []
+        self.latched = False
+        self.busy = False
+        self.status = ui_source('not_activated')
+        self.results = []
+    def _table(self, version):
+        # ***<module>.LiveFlags._table: Failure: Different control flow
+        version0, table = parse_offsets((self.assets / 'FFlags.hpp').read_text(encoding='utf-8-sig'))
+        if version0 == version:
+            return table
+        else:
+            for source in SOURCES:
+                url = source.format(version=version)
+                if self.cancelled.is_set():
+                    break
+                else:
+                    try:
+                        with urllib.request.urlopen(url, timeout=3) as response:
+                            body = response.read(2097153)
+                        if not len(body) > 2097152:
+                            current, table = parse_offsets(body.decode('utf-8-sig'))
+                            if current == version:
+                                return table
+                    except Exception:
+                        pass
+            raise ValueError('Flags pendientes: no hay una tabla completa para ' + version + ui_source('other_features_are_available_no_flags_were_changed'))
+    def start(self):
+        with self.lock:
+            if self.busy or self.latched or self.cancelled.is_set():
+                return
+            else:
+                self.busy = True
+                self.status = ui_source('checking_roblox_7a7ae3e4')
+                self.results = []
+                self.thread = threading.Thread(target=self._apply, daemon=True)
+                self.thread.start()
+    def _apply(self):
+        # irreducible cflow, using cdg fallback
+        # ***<module>.LiveFlags._apply: Failure: Compilation Error
+        target = None
+        flags = load_manifest(self.assets / 'fast_flags.json')
+        target = self.factory()
+        table = self._table(target.version)
+        with self.lock:
+            if self.cancelled.is_set():
+                return
+                        with self.lock:
+                            self.busy = False
+                            if target and self.target is not target:
+                                target.close()
+                            else:
+                                if self.target and (not self.latched) and (not self.originals):
+                                            self.target.close()
+                                            self.target = None
+                self.target = target
+                                applied = 0
+                                for row in flags:
+                                        name, value = (row['name'], row['value'])
+                                        with self.lock:
+                                            if self.cancelled.is_set():
+                                                try:
+                                                    if row['enabled'] is not True:
+                                                        raise ValueError(ui_source('disabled_in_the_source_file'))
+                                                    else:
+                                                        clean, kind = flag_kind(name, row['type'])
+                                                        rva = table.get(clean)
+                                                        if rva is None:
+                                                            raise ValueError(ui_source('does_not_exist_in_the_table_of_this_version'))
+                                                        else:
+                                                            address = target.base + rva
+                                                            if kind == 'string':
+                                                                if not target.writable(address, 32):
+                                                                    raise ValueError(ui_source('string_object_not_available_for_writing'))
+                                                                else:
+                                                                    old = target.read(address, 32)
+                                                                    data = inline_string_bytes(value, old)
+                                                            else:
+                                                                clean, data, kind = flag_bytes(name, value, row['type'])
+                                                            if not target.writable(address, len(data)):
+                                                                raise ValueError(ui_source('protected_memory_or_address_not_available'))
+                                                            else:
+                                                                if kind != 'string':
+                                                                    old = target.read(address, len(data))
+                                                                if kind == 'bool' and old not in [b'\x00', b'\x01']:
+                                                                    raise ValueError(ui_source('the_value_read_does_not_match_the_expected_type'))
+                                                                else:
+                                                                    if old != data:
+                                                                        self.originals.append((address, old, data, name))
+                                                                        target.write(address, data)
+                                                                    applied += 1
+                                                                    self.results.append((name, 'Aplicada' if old != data else ui_source('i_already_had_this_value')))
+                                                except Exception as exc:
+                                                    self.results.append((name, ui_source('skipped') + str(exc)))
+                                            with self.lock:
+                                                if not self.cancelled.is_set():
+                                                    self.latched = applied > 0 or bool(self.originals)
+                                                    self.status = ui_source('0_1_compatible_locked_until_closing').format(applied, len(flags)) if self.latched else ui_source('no_flag_could_be_applied_see_result')
+                                        with self.lock:
+                                            self.busy = False
+                                            if target and self.target is not target:
+                                                target.close()
+                                            else:
+                                                if self.target and (not self.latched) and (not self.originals):
+                                                            self.target.close()
+                                                            self.target = None
+                        except Exception as exc:
+                                with self.lock:
+                                    self.status = str(exc)
+    def close(self):
+        self.cancelled.set()
+        with self.lock:
+            failed = []
+            target = self.target
+            if target:
+                if target.alive():
+                    for address, old, ours, name in reversed(self.originals):
+                        try:
+                            if target.read(address, len(old)) == ours:
+                                target.write(address, old)
+                        except Exception:
+                            failed.append(name)
+                        else:
+                            pass
+                target.close()
+                self.target = None
+            self.originals.clear()
+        return failed

@@ -1,0 +1,395 @@
+# Decompiled with PyLingual (https://pylingual.io)
+# Internal filename: 'movement_features.py'
+# Bytecode version: 3.12.0rc2 (3531)
+# Source timestamp: 1970-01-01 00:00:00 UTC (0)
+
+from translations import source as ui_source
+import math
+import queue
+import struct
+import threading
+import time
+from injectoffset import MemoryAccessError
+from character_memory import CharacterMemory
+from win_input import NativeInput, game_foreground, U
+def boost_vector(vector, progress, xz, y, curve, max_xz, max_y):
+    if curve == ui_source('ease_out'):
+        magnitude = 1 - (1 - progress) ** 3
+    else:
+        if curve == ui_source('linear'):
+            magnitude = progress
+        else:
+            magnitude = math.sin(progress * math.pi)
+    a, b, c = vector
+    a, c = (a * (1 + (xz - 1) * magnitude), c * (1 + (xz - 1) * magnitude))
+    b *= 1 + (y - 1) * magnitude
+    horizontal = math.hypot(a, c)
+    if horizontal > max_xz:
+        a, c = (a * max_xz / horizontal, c * max_xz / horizontal)
+    return (a, max(-max_y, min(max_y, b)), c)
+def skull_velocity(look, power, lift):
+    """Preserve CalcVel from the supplied FallenSkullGuitarr.ahk."""
+    if not all((math.isfinite(value) for value in (*look, power, lift))):
+        raise ValueError(ui_source('invalid_address_or_power'))
+    else:
+        lx, ly, lz = look
+        flat = math.hypot(lx, lz)
+        fx, fz = (lx / flat, lz / flat) if flat > 0.001 else (0.0, (-1.0))
+        return (fx * power, max((-120.0), min(300.0, ly * power * 0.25 + lift)), fz * power)
+class DisplacementGate:
+    WINDOW = 0.12
+    def __init__(self):
+        self.last = None
+        self.next = 0
+        self.samples = []
+    def update(self, identity, position, now, held, minimum):
+        # irreducible cflow, using cdg fallback
+        # ***<module>.DisplacementGate.update: Failure: Compilation Error
+        previous, self.last = (self.last, (identity, position, now))
+        if not previous or previous[0] != identity or (not 0 <= now - previous[2] <= 0.25):
+            self.samples = [(now, position)]
+            self.next = 0
+            return False
+        else:
+            if not held:
+                self.samples = [(now, position)]
+                return False
+            else:
+                self.samples = [(at, point) for at, point in self.samples if 0 <= now - at <= self.WINDOW]
+                    moved = any((math.dist(point, position) > minimum for _, point in self.samples))
+                    self.samples.append((now, position))
+                    if moved and now >= self.next:
+                        self.next = now + 0.5
+                        self.samples = [(now, position)]
+                        return True
+                    else:
+                        point, at = (False,)
+class Feature:
+    def __init__(self, kind, assets, io=None, foreground=game_foreground, memory_factory=CharacterMemory, tp_key_state=None):
+        self.kind, self.assets = (kind, assets)
+        self.io = io or NativeInput()
+        self.foreground, self.memory_factory = (foreground, memory_factory)
+        self.enabled = False
+        self.status = ui_source('disabled')
+        self.thread = None
+        self.cancel = threading.Event()
+        self.events = queue.SimpleQueue()
+        self.held = set()
+        self.lock = threading.Lock()
+        self.key = 112 if kind == 'boost' else ord('G')
+        self.skill = 'Z'
+        self.minimum = 20
+        self.power = 1450
+        if kind == 'skull':
+            self.key, self.power = (1, 645)
+        self.lift, self.duration = (55, 140)
+        self.xz, self.y = (2.0, 1.5)
+        self.curve = ui_source('sine')
+        self.cooldown = 500
+        self.max_xz, self.max_y = (200.0, 150.0)
+        self.frames, self.burst = (12, 3)
+        self.auto_timing, self.delay = (True, 50)
+        self.count = 0
+        self.tp_key_state = tp_key_state or (lambda key: bool(U.GetAsyncKeyState(key) & 32768))
+    def feed(self, kind, key, down):
+        # ***<module>.Feature.feed: Failure: Different control flow
+        if not self.enabled or kind != (0 if self.kind == 'skull' else 1):
+            return None
+        else:
+            with self.lock:
+                repeat = key in self.held
+                if down:
+                    self.held.add(key)
+                else:
+                    self.held.discard(key)
+            if not down or not repeat:
+                    self.events.put(key)
+    def start(self):
+        if self.thread and self.thread.is_alive():
+            raise RuntimeError(ui_source('wait_for_the_detention_to_end'))
+        else:
+            self.cancel = threading.Event()
+            self.events = queue.SimpleQueue()
+            self.held.clear()
+            self.enabled = True
+            self.status = ui_source('connecting_with_roblox')
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+    def active(self):
+        return self.enabled and (not self.cancel.is_set()) and self.foreground()
+    def tap(self, key):
+        if not self.active():
+            return False
+        else:
+            self.io.send(1, key, True)
+            try:
+                self.cancel.wait(0.001)
+            finally:
+                self.io.send(1, key, False)
+            return self.active()
+    def _run(self):
+        # irreducible cflow, using cdg fallback
+        # ***<module>.Feature._run: Failure: Compilation Error
+        if self.kind == 'tp':
+            return self._run_tp()
+        else:
+            memory = None
+        memory = self.memory_factory(self.assets, self.cancel, writable=self.kind != 'tp')
+        gate = DisplacementGate()
+        next_action = 0
+        self.status = ui_source('active_waiting') + (ui_source('r_movement') if self.kind == 'tp' else ui_source('your_key_373c70bb'))
+            while not self.cancel.wait(0.008):
+                if not self.foreground():
+                    gate = DisplacementGate()
+                    with self.lock:
+                        self.held.clear()
+                    while not self.events.empty():
+                        self.events.get()
+                    self.status = ui_source('active_select_roblox')
+                    continue
+                    identity, position = memory.resolve()
+                        keys = []
+                        while not self.events.empty():
+                            keys.append(self.events.get())
+                        if self.kind == 'tp':
+                            if 164 in keys or 18 in keys:
+                                modes = ['Z', 'X', 'C', 'V']
+                                self.skill = modes[(modes.index(self.skill) + 1) % 4]
+                            held = self.tp_key_state(ord('R'))
+                            if gate.update(identity, position, time.perf_counter(), held, self.minimum):
+                                for _ in range(5):
+                                    if not self.tap(ord(self.skill)):
+                                        break
+                                    self.count += 1
+                                    self.status = 'Soru ' + self.skill + ' Ãƒâ€”5 Ã‚Â· ' + str(self.count) + ui_source('activations')
+                            if self.key in keys and time.monotonic() >= next_action and self.active():
+                                        next_action = time.monotonic() + (self.cooldown / 1000 if self.kind == 'boost' else 0.09 if self.kind == 'skull' else 0.55)
+                                        if self.kind == 'boost':
+                                            self._boost(memory, identity)
+                                        else:
+                                            if self.kind == 'skull':
+                                                self._skull(memory, identity)
+                                            else:
+                                                self._jump(memory, identity)
+                            if memory:
+                                memory.close()
+                            self.enabled = False
+                            if not self.status.startswith(('Error:', ui_source('restoration'))):
+                                self.status = ui_source('disabled')
+                        except Exception as exc:
+                                if not memory.target.alive():
+                                    raise
+                                else:
+                                    gate = DisplacementGate()
+                                    while not self.events.empty():
+                                        self.events.get()
+                                    self.status = str(exc)
+                                    self.cancel.wait(0.15)
+                                    except (OSError, MemoryAccessError) as exc:
+                                            gate = DisplacementGate()
+                                            self.status = ui_source('paused_ab6be37d') + str(exc)
+                                            self.cancel.wait(0.1)
+                except InterruptedError:
+                        pass
+                    except Exception as exc:
+                            self.status = ui_source('error') + str(exc)
+    def _run_tp(self):
+        # irreducible cflow, using cdg fallback
+        """Read-only detection; reconnect after a replaced Roblox process."""
+        # ***<module>.Feature._run_tp: Failure: Compilation Error
+        memory = None
+        gate = DisplacementGate()
+        while not self.cancel.wait(0.008):
+            if not self.foreground():
+                gate = DisplacementGate()
+                with self.lock:
+                    self.held.clear()
+                while not self.events.empty():
+                    self.events.get()
+                self.status = ui_source('active_select_roblox')
+                continue
+                if memory is None:
+                    memory = self.memory_factory(self.assets, self.cancel, writable=False)
+                    self.status = ui_source('active_waiting') + ui_source('r_movement')
+                identity, position = memory.resolve()
+                keys = []
+                while not self.events.empty():
+                    keys.append(self.events.get())
+                if 164 in keys or 18 in keys:
+                    modes = ['Z', 'X', 'C', 'V']
+                    self.skill = modes[(modes.index(self.skill) + 1) % 4]
+                with self.lock:
+                    held = ord('R') in self.held
+                held = self.tp_key_state(ord('R')) or held
+                if gate.update(identity, position, time.perf_counter(), held, self.minimum):
+                    key = ord(self.skill)
+                    complete = True
+                    for _ in range(5):
+                            if not self.active():
+                                complete = False
+                                break
+                            else:
+                                self.io.send(1, key, True)
+                                self.cancel.wait(0.02)
+                                    self.io.send(1, key, False)
+                                    if self.cancel.wait(0.008) or not self.active():
+                                        complete = False
+                                        break
+                            if complete:
+                                self.count += 1
+                                self.status = 'Soru ' + self.skill + ' Ã—5 Â· ' + str(self.count) + ui_source('activations')
+                        if memory:
+                            memory.close()
+                        self.enabled = False
+                        if not self.status.startswith('Error:'):
+                            self.status = ui_source('disabled')
+                            except (MemoryAccessError, OSError) as exc:
+                                    gate = DisplacementGate()
+                                    if memory:
+                                        memory.close()
+                                        memory = None
+                                    self.status = ui_source('paused_ab6be37d') + str(exc)
+                                    self.cancel.wait(0.15)
+            except InterruptedError:
+                    pass
+                except Exception as exc:
+                        self.status = ui_source('error') + str(exc)
+    def _boost(self, memory, identity):
+        if not self.tap(ord('Z')):
+            return
+        else:
+            vector = struct.unpack('<3f', memory.field('velocity'))
+            if not all((math.isfinite(v) for v in vector)):
+                raise ValueError(ui_source('invalid_speed'))
+            else:
+                if self.auto_timing:
+                    base = math.sqrt(sum((v * v for v in vector)))
+                    for _ in range(40):
+                        if self.cancel.wait(0.008) or not self.active():
+                            return None
+                        else:
+                            if memory.resolve()[0] != identity:
+                                return
+                            else:
+                                current = struct.unpack('<3f', memory.field('velocity'))
+                                if not all((math.isfinite(v) for v in current)):
+                                    raise ValueError(ui_source('invalid_speed'))
+                                else:
+                                    if math.sqrt(sum((v * v for v in current))) - base > 30:
+                                        break
+                else:
+                    if self.cancel.wait(self.delay / 1000):
+                        return
+                if not self.active() or memory.resolve()[0] != identity:
+                    return None
+                else:
+                    vector = struct.unpack('<3f', memory.field('velocity'))
+                    if not all((math.isfinite(v) for v in vector)):
+                        raise ValueError(ui_source('invalid_speed'))
+                    else:
+                        frames, burst = (self.frames, self.burst)
+                        for frame in range(1, frames + 1):
+                            if not self.active() or memory.resolve()[0] != identity:
+                                return None
+                            else:
+                                value = boost_vector(vector, frame / frames, self.xz, self.y, self.curve, self.max_xz, self.max_y)
+                                for _ in range(burst):
+                                    if not self.active():
+                                        return
+                                    else:
+                                        memory.write_field('velocity', struct.pack('<3f', *value))
+                                        if self.cancel.wait(0.001):
+                                            return
+                                if self.cancel.wait(0.016):
+                                    return
+                        self.count += 1
+                        self.status = ui_source('z_boost_sent') + str(self.count) + ui_source('activations')
+    def _skull(self, memory, identity):
+        if not self.active() or memory.resolve()[0] != identity:
+            return None
+        else:
+            if 'skull' not in memory.equipped_tool().lower():
+                self.status = ui_source('equip_skull_guitar_and_left_click')
+                return
+            else:
+                vector = skull_velocity(memory.camera_look(), self.power, self.lift)
+                deadline = time.monotonic() + self.duration / 1000
+                while self.active():
+                    if memory.resolve()[0] != identity:
+                        return
+                    if 'skull' not in memory.equipped_tool().lower():
+                        self.status = ui_source('equip_skull_guitar_and_left_click')
+                        return
+                    memory.write_field('velocity', struct.pack('<3f', *vector))
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if self.cancel.wait(min(0.005, remaining)):
+                        return
+                if self.active():
+                    self.count += 1
+                    self.status = ui_source('skull_guitar_sent') + str(self.count) + ui_source('activations')
+    def _jump(self, memory, identity):
+        # irreducible cflow, using cdg fallback
+        # ***<module>.Feature._jump: Failure: Compilation Error
+        original = {name: memory.field(name) for name in ['power', 'height', 'use_power']}
+        power = max(100.0, min(14500.0, self.power))
+        written = {}
+        values = {'use_power': b'\x01', 'power': struct.pack('<f', power), 'height': struct.pack('<f', power * 0.16)}
+        async def apply():
+            # ***<module>.Feature._jump.apply: Failure: Different control flow
+            if not self.active() or memory.resolve()[0] != identity:
+                return False
+            else:
+                for name, value in values.items():
+                    if not self.active():
+                        return False
+                    else:
+                        memory.write_field(name, value)
+                        written[name] = value
+                velocity = struct.unpack('<3f', memory.field('velocity'))
+                if not all((math.isfinite(v) for v in velocity)):
+                    raise ValueError(ui_source('invalid_speed'))
+                else:
+                    memory.write_field('velocity', struct.pack('<3f', velocity[0], max(12.0, min(3200.0, power * 0.42 * 0.62)), velocity[2]))
+                    return True
+        if not apply() or self.cancel.wait(0.018):
+                failures = memory.restore(identity, original, written)
+                if failures:
+                    self.status = ui_source('restoration_pending') + ', '.join(failures) + ui_source('restart_the_character')
+                self.io.send(1, 32, True)
+                    self.cancel.wait(0.032)
+                        self.io.send(1, 32, False)
+                        if not self.active():
+                            pass
+                            if failures:
+                                self.status = ui_source('restoration_pending') + ', '.join(failures) + ui_source('restart_the_character')
+                            if self.cancel.wait(0.09) or not apply():
+                                    failures = memory.restore(identity, original, written)
+                                    if failures:
+                                        self.status = ui_source('restoration_pending') + ', '.join(failures) + ui_source('restart_the_character')
+                                    self.cancel.wait(0.46)
+                                    self.count += 1
+                                    self.status = ui_source('jump_sent') + str(self.count) + ui_source('activations')
+                                        failures = memory.restore(identity, original, written)
+                                        if failures:
+                                            self.status = ui_source('restoration_pending') + ', '.join(failures) + ui_source('restart_the_character')
+    def request_stop(self):
+        self.enabled = False
+        self.cancel.set()
+        with self.lock:
+            self.held.clear()
+    def stop(self):
+        self.request_stop()
+        if self.thread and self.thread is not threading.current_thread():
+                self.thread.join(0.8)
+        if self.thread and self.thread.is_alive():
+            self.status = ui_source('stopping')
+        else:
+            if not self.status.startswith(('Error:', ui_source('restoration'))):
+                self.status = ui_source('disabled')
+    def close(self):
+        self.stop()
+        if self.thread:
+            self.thread.join(8)
+        self.io.close()

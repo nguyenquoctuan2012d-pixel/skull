@@ -1,0 +1,226 @@
+# Decompiled with PyLingual (https://pylingual.io)
+# Internal filename: 'character_memory.py'
+# Bytecode version: 3.12.0rc2 (3531)
+# Source timestamp: 1970-01-01 00:00:00 UTC (0)
+
+"""Version-matched local-character fields for the supplied movement scripts."""
+from translations import source as ui_source
+import ctypes as C
+import json
+import math
+from pathlib import Path
+import re
+import struct
+import threading
+import urllib.request
+from injectoffset import ProcessMemory, Instance, get_data_model, MemoryAccessError
+from live_flags import WindowsTarget, MBI
+from offsets import OffsetTable
+SOURCES = ('https://rbxoffsets.com/api/v1/windows/offsets/{version}/final/offsets.json', 'https://rbxoffsets.com/api/v1/windows/offsets/{version}/json', 'https://offsets.imtheo.lol/offsets.json')
+REQUIRED = {'FakeDataModel': ('Pointer', 'RealDataModel'), 'Instance': ('NameContainer', 'Name', 'ClassDescriptor', 'ClassName', 'ChildrenStart', 'ChildrenEnd', 'Parent'), 'DataModel': ('GameId', 'PlaceId'), 'Player': ('LocalPlayer', 'ModelInstance', 'Team'), 'Workspace': ('CurrentCamera',), 'Camera': ('Position', 'Rotation', 'ViewportSize'), 'VisualEngine': ('Pointer', 'ViewMatrix'), 'TaskScheduler': ('Pointer', 'JobStart', 'JobEnd', 'JobName'), 'Humanoid': ('Health', 'JumpPower', 'JumpHeight', 'UseJumpPower'), 'BasePart': ('Primitive',), 'Primitive': ('Position', 'AssemblyLinearVelocity')}
+class IncompleteOffsetTable(ValueError):
+    pass
+def parse_table(raw, version):
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(ui_source('table_is_not_a_json_object'))
+    else:
+        version = version.lower()
+        declared = data.get('Roblox Version')
+        if not isinstance(declared, str) or declared.lower() != version:
+            raise ValueError(ui_source('offsets_do_not_match_open_roblox_version'))
+        else:
+            table = OffsetTable.__new__(OffsetTable)
+            table.version, table.values = (version, data.get('Offsets', data))
+            missing = []
+            required = REQUIRED
+            if not all((table.values.get('VisualEngine', {}).get(n) for n in ('Pointer', 'ViewMatrix'))):
+                required = {g: n for g, n in REQUIRED.items() if g not in ['VisualEngine', 'TaskScheduler']}
+                required['Camera'] = ('Position', 'Rotation', 'FieldOfView')
+                required['MouseService'] = ('InputObject', 'MousePosition')
+            for group, names in required.items():
+                for name in names:
+                    try:
+                        value = table.off(group, name)
+                    except (KeyError, TypeError, ValueError):
+                        missing.append(group + '.' + name)
+                    else:
+                        if value == 0 and (group, name) != ('Instance', 'Name'):
+                                missing.append(group + '.' + name)
+            if missing:
+                raise IncompleteOffsetTable(ui_source('incomplete_table') + ', '.join(missing))
+            else:
+                return table
+def load_table(assets, version, cancel):
+    if cancel.is_set():
+        raise InterruptedError(ui_source('canceled_start'))
+    else:
+        version = version.lower()
+        if not re.fullmatch('version-[0-9a-f]{16}', version):
+            raise MemoryAccessError(ui_source('roblox_version_is_invalid'))
+        else:
+            incomplete = ''
+            for filename in ['offsets-' + version + '.json', 'silent-offsets.json']:
+                try:
+                    return parse_table((Path(assets) / filename).read_text(encoding='utf-8-sig'), version)
+                except IncompleteOffsetTable as exc:
+                    incomplete = str(exc)
+                except (OSError, ValueError, KeyError, TypeError, UnicodeError):
+                    pass
+                else:
+                    pass
+            for source in SOURCES:
+                if cancel.is_set():
+                    raise InterruptedError(ui_source('canceled_start'))
+                else:
+                    try:
+                        url = source.format(version=version)
+                        request = urllib.request.Request(url, headers={'User-Agent': 'ParaHallow/2026'})
+                        with urllib.request.urlopen(request, timeout=3) as response:
+                            raw = response.read(2000001)
+                        if len(raw) > 2000000:
+                            raise ValueError(ui_source('table_too_large'))
+                        else:
+                            table = parse_table(raw.decode('utf-8-sig'), version)
+                            if cancel.is_set():
+                                raise InterruptedError(ui_source('canceled_start'))
+                            else:
+                                return table
+                    except IncompleteOffsetTable as exc:
+                        incomplete = str(exc)
+                    except (OSError, ValueError, KeyError, TypeError, UnicodeError):
+                        pass
+            if cancel.is_set():
+                raise InterruptedError(ui_source('canceled_start'))
+            else:
+                detail = ' ' + incomplete + '.' if incomplete else ''
+                raise MemoryAccessError(ui_source('there_are_no_complete_offsets_for') + version + '.' + detail + ui_source('roblox_was_not_modified'))
+class CharacterMemory(ProcessMemory):
+    def __init__(self, assets, cancel, writable=False, allow_other_games=False, resolve_on_open=True):
+        # irreducible cflow, using cdg fallback
+        # ***<module>.CharacterMemory.__init__: Failure: Compilation Error
+        self.target = WindowsTarget(writable=writable)
+        self.cancelled, self.can_write, self.slots = (cancel, writable, {})
+        self.allow_other_games = allow_other_games
+        self.table = load_table(assets, self.target.version, cancel)
+        self.base, self.pid = (self.target.base, self.target.pid)
+        self.fields = {}
+        self.identity = None
+        if resolve_on_open:
+            self.resolve()
+                except Exception:
+                    self.target.close()
+                    raise
+                        pass
+    def resolve(self):
+        if self.cancelled.is_set():
+            raise InterruptedError('Cancelado')
+        else:
+            if not self.target.alive():
+                raise MemoryAccessError(ui_source('roblox_closed'))
+            else:
+                t = self.table
+                dm = get_data_model(self, self.base, t)
+                if not self.u64(dm.address + t.off('DataModel', 'GameId')):
+                    raise MemoryAccessError(ui_source('waiting_for_the_game'))
+                else:
+                    if not getattr(self, 'allow_other_games', False) and self.u64(dm.address + t.off('DataModel', 'GameId')) != 994732206:
+                        raise MemoryAccessError(ui_source('these_functions_are_for_blox_fruits'))
+                    else:
+                        players = dm.child_by_class('Players')
+                        if not players:
+                            raise MemoryAccessError(ui_source('waiting_players'))
+                        else:
+                            local = self.u64(players.address + t.off('Player', 'LocalPlayer'))
+                            model = self.u64(local + t.off('Player', 'ModelInstance')) if local else 0
+                            if not model:
+                                raise MemoryAccessError(ui_source('waiting_character'))
+                            else:
+                                char = Instance(self, model, t)
+                                human, root = (char.child_by_class('Humanoid'), char.child_by_name('HumanoidRootPart'))
+                                if not human or not root:
+                                    raise MemoryAccessError(ui_source('waiting_for_humanoidrootpart'))
+                                else:
+                                    health = self.f32(human.address + t.off('Humanoid', 'Health'))
+                                    if not math.isfinite(health) or health <= 0:
+                                        raise MemoryAccessError(ui_source('waiting_character_alive'))
+                                    else:
+                                        primitive = self.u64(root.address + t.off('BasePart', 'Primitive'))
+                                        if primitive < 65536:
+                                            raise MemoryAccessError(ui_source('invalid_primitive'))
+                                        else:
+                                            self.identity = (self.pid, model, human.address, primitive)
+                                            self.position_address = primitive + t.off('Primitive', 'Position')
+                                            self.fields = {'velocity': (primitive + t.off('Primitive', 'AssemblyLinearVelocity'), 12), 'power': (human.address + t.off('Humanoid', 'JumpPower'), 4), 'height': (human.address + t.off('Humanoid', 'JumpHeight'), 4), 'use_power': (human.address + t.off('Humanoid', 'UseJumpPower'), 1)}
+                                            return (self.identity, self.vec3(self.position_address))
+    def field(self, name):
+        address, size = self.fields[name]
+        return self.read(address, size)
+    def equipped_tool(self):
+        character = Instance(self, self.identity[1], self.table)
+        for child in character.children():
+            if child.class_name == 'Tool':
+                return child.name
+        return ''
+    def camera_look(self):
+        dm = get_data_model(self, self.base, self.table)
+        workspace = dm.child_by_class('Workspace') or dm.child_by_name('Workspace')
+        if not workspace:
+            raise MemoryAccessError(ui_source('waiting_workspace'))
+        else:
+            camera = self.u64(workspace.address + self.table.off('Workspace', 'CurrentCamera'))
+            if camera < 65536:
+                raise MemoryAccessError(ui_source('camera_not_available'))
+            else:
+                rotation = struct.unpack('<9f', self.read(camera + self.table.off('Camera', 'Rotation'), 36))
+                look = tuple((-rotation[index] for index in (2, 5, 8)))
+                length = math.sqrt(sum((value * value for value in look)))
+                if not all((math.isfinite(value) for value in rotation)) or not length > 0.001:
+                    raise MemoryAccessError(ui_source('invalid_camera_address'))
+                else:
+                    return tuple((value / length for value in look))
+    def write_field(self, name, data):
+        address, size = self.fields[name]
+        if not self.can_write or len(data) != size or self.cancelled.is_set():
+            raise MemoryAccessError(ui_source('canceled_write_or_invalid_field'))
+        else:
+            self._write_field(address, data)
+    def _write_field(self, address, data):
+        if not self.can_write or not self.target.alive():
+            raise MemoryAccessError(ui_source('roblox_is_not_available'))
+        else:
+            info = MBI()
+            if not self.target.k.VirtualQueryEx(self.target.handle, address, C.byref(info), C.sizeof(info)) or info.State != 4096 or info.Protect not in (4, 8) or (address + len(data) > info.BaseAddress + info.RegionSize):
+                raise MemoryAccessError(ui_source('the_field_is_not_writeable'))
+            else:
+                done = C.c_size_t()
+                buf = C.create_string_buffer(data)
+                if not self.target.k.WriteProcessMemory(self.target.handle, address, buf, len(data), C.byref(done)) or done.value != len(data):
+                    raise MemoryAccessError(ui_source('roblox_rejected_the_write'))
+    def restore(self, identity, original, written):
+        # ***<module>.CharacterMemory.restore: Failure: Different control flow
+        try:
+            saved = self.cancelled
+            self.cancelled = threading.Event()
+            try:
+                self.resolve()
+            except:
+                pass
+            self.cancelled = saved
+            if self.identity != identity:
+                return []
+            else:
+                failed = []
+                for name, data in original.items():
+                    try:
+                        if name in written and self.field(name) == written[name]:
+                                self._write_field(self.fields[name][0], data)
+                    except Exception:
+                        failed.append(name)
+                    else:
+                        pass
+                return failed
+        except Exception:
+            return list(written)
+    def close(self):
+        self.target.close()

@@ -1,0 +1,219 @@
+# Decompiled with PyLingual (https://pylingual.io)
+# Internal filename: 'movement_panel.py'
+# Bytecode version: 3.12.0rc2 (3531)
+# Source timestamp: 1970-01-01 00:00:00 UTC (0)
+
+from translations import source as ui_source
+from PySide6.QtCore import QTimer, QSettings
+from PySide6.QtWidgets import QVBoxLayout, QLabel, QPushButton, QTabWidget, QWidget, QFormLayout, QSpinBox, QDoubleSpinBox, QComboBox, QCheckBox, QScrollArea, QFrame
+from movement_features import Feature
+class MovementModules:
+    def __init__(self, assets):
+        self.boost = Feature('boost', assets)
+        self.tp = Feature('tp', assets)
+        self.jump = Feature('jump', assets)
+        self.skull = Feature('skull', assets)
+        self.features = (self.boost, self.tp, self.jump, self.skull)
+    def feed(self, kind, key, down):
+        if kind == 1 and key == 119 and down:
+            for feature in self.features:
+                feature.request_stop()
+        else:
+            for feature in self.features:
+                feature.feed(kind, key, down)
+    def stop(self):
+        for feature in self.features:
+            feature.request_stop()
+        for feature in self.features:
+            feature.stop()
+    def close(self):
+        for feature in self.features:
+            feature.request_stop()
+        for feature in self.features:
+            feature.close()
+class MovementPanel(QWidget):
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.owner = owner
+        self.settings = QSettings('SnowaaLowEnds', 'MovementModules')
+        self.controls = []
+        self.fields = {}
+        layout = QVBoxLayout(self)
+        tabs = QTabWidget()
+        self.tabs = tabs
+        layout.addWidget(tabs, 1)
+        m = owner.movement
+        self.boost_page(tabs, m.boost)
+        self.tp_page(tabs, m.tp)
+        self.jump_page(tabs, m.jump)
+        self.skull_page(tabs, m.skull)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(100)
+    def scroll(self, widget):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(widget)
+        scroll.viewport().setAutoFillBackground(False)
+        return scroll
+    def page(self, tabs, name, feature):
+        panel = QWidget()
+        panel.setObjectName('optionsPage')
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(18, 18, 18, 18)
+        heading = QLabel(name)
+        heading.setStyleSheet('font-size:23px;font-weight:600;')
+        layout.addWidget(heading)
+        button = QPushButton(ui_source('activate'))
+        button.setCheckable(True)
+        button.setAccessibleName(name + ui_source('enable_or_disable'))
+        button.clicked.connect(lambda checked: self.toggle(feature, checked))
+        layout.addWidget(button)
+        state = QLabel(feature.status)
+        state.setWordWrap(True)
+        layout.addWidget(state)
+        body = QWidget()
+        form = QFormLayout(body)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        layout.addWidget(body)
+        layout.addStretch()
+        self.controls.append((feature, button, state, body))
+        tabs.addTab(self.scroll(panel), name)
+        return form
+    def toggle(self, feature, checked):
+        try:
+            if checked:
+                self.check_conflict(feature)
+                feature.start()
+            else:
+                feature.stop()
+        except Exception as exc:
+            feature.status = ui_source('error') + str(exc)
+        self.refresh()
+    def check_conflict(self, feature):
+        o = self.owner
+        if o.auto_soru.enabled and (not o.auto_soru.detect_only) and (feature.kind != 'tp') and (feature.key == o.auto_soru.key):
+            raise RuntimeError(ui_source('that_key_is_in_use_by_auto_soru_choose_another'))
+        else:
+            if not o.hooks:
+                raise RuntimeError(ui_source('key_control_is_not_available_close_and_open_snowaa_beta'))
+            else:
+                if feature.kind == 'tp':
+                    if hasattr(o, 'reference') and any((o.reference.options.r_spam, o.reference.options.dodge)):
+                        raise RuntimeError(ui_source('turn_off_repeat_soru_and_dodge_to_release_r'))
+                    else:
+                        if o.auto_soru.enabled and (not o.auto_soru.detect_only):
+                            raise RuntimeError(ui_source('disable_auto_soru_before_activating_soru_skill'))
+                        else:
+                            if o.soru.enabled:
+                                raise RuntimeError(ui_source('disable_soru_4_in_macros'))
+                            else:
+                                if o.ragdoll.process and o.bind.currentText() == 'R':
+                                    raise RuntimeError(ui_source('r_is_in_use_by_ragdoll_change_its_key_or_disable_it'))
+                                else:
+                                    if o.extras.scan:
+                                        raise RuntimeError(ui_source('disable_soru_per_pixel_to_reserve_alt_for_this_function'))
+                else:
+                    for other in [o.movement.boost, o.movement.jump, o.movement.skull]:
+                        if other is not feature and other.enabled and (other.key == feature.key):
+                                    raise RuntimeError(ui_source('the_key_matches_another_active_function_choose_another'))
+                    if o.extras.boost:
+                        if o.extras.key == (0 if feature.kind == 'skull' else 1, feature.key):
+                            raise RuntimeError(ui_source('the_key_matches_z_boost_above_choose_another_one_or_disable_it'))
+    def store(self, feature, attr, value):
+        setattr(feature, attr, value)
+        self.settings.setValue(feature.kind + '/' + attr, value)
+    def number(self, form, feature, title, attr, low, high, decimals=0, help=''):
+        widget = QDoubleSpinBox() if decimals else QSpinBox()
+        if decimals:
+            widget.setDecimals(decimals)
+            widget.setSingleStep(0.1)
+        widget.setRange(low, high)
+        default = getattr(feature, attr)
+        try:
+            value = float(self.settings.value(feature.kind + '/' + attr, default))
+        except (ValueError, TypeError):
+            value = default
+        widget.setValue(value if decimals else int(value))
+        setattr(feature, attr, widget.value())
+        widget.setToolTip(help)
+        widget.setAccessibleName(title)
+        widget.valueChanged.connect(lambda value: self.store(feature, attr, value))
+        form.addRow(title, widget)
+        self.fields[feature.kind, attr] = widget
+        return widget
+    def choice(self, form, feature, title, attr, options):
+        widget = QComboBox()
+        widget.addItems([name for name, value in options])
+        value = self.settings.value(feature.kind + '/' + attr, getattr(feature, attr))
+        index = next((i for i, (name, key) in enumerate(options) if str(key) == str(value)), 0)
+        widget.setCurrentIndex(index)
+        setattr(feature, attr, options[index][1])
+        widget.currentIndexChanged.connect(lambda i: self.store(feature, attr, options[i][1]))
+        widget.setAccessibleName(title)
+        form.addRow(title, widget)
+        self.fields[feature.kind, attr] = widget
+        return widget
+    def key(self, form, feature):
+        options = [(chr(n), n) for n in range(65, 91)]
+        options += [('F' + str(n), 111 + n) for n in range(1, 13) if n not in [8, 10]]
+        self.choice(form, feature, ui_source('activation_key'), 'key', options)
+    def boost_page(self, tabs, f):
+        form = self.page(tabs, ui_source('z_boost'), f)
+        self.key(form, f)
+        presets = QComboBox()
+        presets.addItems([ui_source('custom'), ui_source('mild'), ui_source('normal'), ui_source('strong'), ui_source('extreme')])
+        form.addRow(ui_source('quick_setup'), presets)
+        self.number(form, f, ui_source('horizontal_xz_multiplier'), 'xz', 1, 5, 1)
+        self.number(form, f, ui_source('vertical_y_multiplier'), 'y', 1, 3, 1)
+        self.choice(form, f, ui_source('impulse_curve'), 'curve', [(x, x) for x in [ui_source('sine'), ui_source('ease_out'), ui_source('linear')]])
+        self.number(form, f, ui_source('wait_between_pulses_ms'), 'cooldown', 50, 10000)
+        self.number(form, f, ui_source('maximum_horizontal_speed'), 'max_xz', 1, 10000, 1)
+        self.number(form, f, ui_source('maximum_vertical_speed'), 'max_y', 1, 10000, 1)
+        self.number(form, f, ui_source('steps_of_impulse'), 'frames', 1, 120)
+        self.number(form, f, ui_source('repetitions_per_step'), 'burst', 1, 30)
+        self.number(form, f, ui_source('z_manual_delay_ms'), 'delay', 0, 1000)
+        auto = QCheckBox(ui_source('synchronize_z'))
+        raw = self.settings.value('boost/auto_timing', True)
+        f.auto_timing = str(raw).lower() in ['true', '1']
+        auto.setChecked(f.auto_timing)
+        auto.toggled.connect(lambda value: self.store(f, 'auto_timing', value))
+        form.addRow(auto)
+        def preset(index):
+            values = {1: (1.5, 1.2), 2: (2.0, 1.5), 3: (3.0, 2.0), 4: (5.0, 3.0)}
+            if index in values:
+                for attr, value in zip(('xz', 'y'), values[index]):
+                    self.fields['boost', attr].setValue(value)
+        presets.currentIndexChanged.connect(preset)
+    def tp_page(self, tabs, f):
+        form = self.page(tabs, ui_source('soru_ability'), f)
+        self.choice(form, f, ui_source('ability'), 'skill', [(x, x) for x in ['Z', 'X', 'C', 'V']])
+        self.number(form, f, ui_source('minimum_offset_studs'), 'minimum', 1, 1000, 1)
+    def jump_page(self, tabs, f):
+        form = self.page(tabs, ui_source('jump'), f)
+        self.key(form, f)
+        self.number(form, f, ui_source('jump_power'), 'power', 100, 14500)
+    def skull_page(self, tabs, f):
+        form = self.page(tabs, 'Skull Guitar', f)
+        activation = QLabel(ui_source('left_click'))
+        activation.setToolTip(ui_source('activate_this_option_and_use_left_click_with_skull_guitar_equipped_f'))
+        form.addRow(ui_source('activation'), activation)
+        self.number(form, f, ui_source('power'), 'power', 100, 3000)
+        self.number(form, f, ui_source('elevation'), 'lift', 0, 320)
+        self.number(form, f, ui_source('pulse_duration_ms'), 'duration', 40, 600)
+    def refresh(self):
+        for feature, button, status, body in self.controls:
+            active = feature.enabled
+            stopping = bool(getattr(feature, 'thread', None) and feature.thread.is_alive() and (not active))
+            button.blockSignals(True)
+            button.setChecked(active)
+            button.blockSignals(False)
+            button.setText(ui_source('stopping') if stopping else ui_source('disable') if active else ui_source('activate'))
+            button.setEnabled(not stopping)
+            body.setEnabled(not active and (not stopping))
+            status.setText(feature.status)
+        combo = self.fields['tp', 'skill']
+        combo.blockSignals(True)
+        combo.setCurrentText(self.owner.movement.tp.skill)
+        combo.blockSignals(False)

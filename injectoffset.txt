@@ -1,0 +1,415 @@
+# Decompiled with PyLingual (https://pylingual.io)
+# Internal filename: 'injectoffset.py'
+# Bytecode version: 3.12.0rc2 (3531)
+# Source timestamp: 1970-01-01 00:00:00 UTC (0)
+
+"""Read snapshots and bounded, explicitly armed slot writes for the supplied writer.\n\nNo scanning/writing is performed at import. The controller must opt into writes.\nThe data-model graph and all pointers are refreshed on each frame.\n"""
+from translations import source as ui_source
+import ctypes as C
+from ctypes import wintypes as W
+from dataclasses import dataclass
+import math
+import struct
+import threading
+import time
+from live_flags import WindowsTarget, MBI
+class MemoryAccessError(RuntimeError):
+    pass
+class ProcessMemory:
+    def __init__(self, table, writable=False):
+        self.target = WindowsTarget(writable=writable)
+        self.cancelled = threading.Event()
+        self.can_write = writable
+        self.slots = {}
+        if self.target.version != table.version:
+            self.close()
+            raise MemoryAccessError(ui_source('silent_aim_table_does_not_match_roblox_no_memory_was_written'))
+        else:
+            self.base = self.target.base
+            self.pid = self.target.pid
+    def read(self, address, size):
+        if not isinstance(address, int) or address < 65536 or size < 0 or (size > 1048576):
+            raise MemoryAccessError(ui_source('invalid_pointer_or_size'))
+        else:
+            try:
+                return self.target.read(address, size)
+            except Exception as exc:
+                raise MemoryAccessError(str(exc)) from exc
+    def allow_slot(self, address, size):
+        if size not in [4, 8]:
+            raise MemoryAccessError(ui_source('only_coordinate_pairs_of_4_or_8_bytes_are_authorized'))
+        else:
+            info = MBI()
+            if not self.target.k.VirtualQueryEx(self.target.handle, address, C.byref(info), C.sizeof(info)):
+                raise MemoryAccessError(ui_source('could_not_query_the_coordinate_field'))
+            else:
+                if info.State != 4096 or info.Protect not in (4, 8) or address + size > info.BaseAddress + info.RegionSize:
+                    raise MemoryAccessError(ui_source('the_field_does_not_support_normal_writing'))
+                else:
+                    self.slots[address] = size
+    def write(self, address, data):
+        if not self.can_write or self.slots.get(address) != len(data):
+            raise MemoryAccessError(ui_source('unauthorized_writing_for_this_field'))
+        else:
+            if not self.target.alive():
+                raise MemoryAccessError(ui_source('roblox_closed'))
+            else:
+                done = C.c_size_t()
+                buf = C.create_string_buffer(data)
+                if not self.target.k.WriteProcessMemory(self.target.handle, address, buf, len(data), C.byref(done)) or done.value != len(data):
+                    raise MemoryAccessError(ui_source('roblox_rejected_writing_coordinates'))
+    def u64(self, address):
+        return struct.unpack('<Q', self.read(address, 8))[0]
+    def f32(self, address):
+        return struct.unpack('<f', self.read(address, 4))[0]
+    def vec3(self, address):
+        v = struct.unpack('<3f', self.read(address, 12))
+        if not all((math.isfinite(n) and abs(n) < 10000000 for n in v)):
+            raise MemoryAccessError(ui_source('invalid_vector'))
+        else:
+            return v
+    def string(self, address):
+        if not address:
+            return ''
+        else:
+            raw = self.read(address, 32)
+            length, capacity = struct.unpack('<QQ', raw[16:32])
+            if length > 1024 or capacity < length or capacity > 1048576:
+                raise MemoryAccessError(ui_source('invalid_string'))
+            else:
+                data = raw[:length] if capacity < 16 else self.read(struct.unpack('<Q', raw[:8])[0], length)
+                return data.decode('utf-8', errors='replace')
+    def close(self):
+        self.cancelled.set()
+        self.target.close()
+class Instance:
+    def __init__(self, mem, address, table):
+        self.mem, self.address, self.table = (mem, address, table)
+    def off(self, g, n):
+        return self.table.off(g, n)
+    @property
+    def name(self):
+        container = self.mem.u64(self.address + self.off('Instance', 'NameContainer'))
+        return self.mem.string(container + self.off('Instance', 'Name'))
+    @property
+    def class_name(self):
+        desc = self.mem.u64(self.address + self.off('Instance', 'ClassDescriptor'))
+        return self.mem.string(self.mem.u64(desc + self.off('Instance', 'ClassName')))
+    def children(self):
+        vector = self.mem.u64(self.address + self.off('Instance', 'ChildrenStart'))
+        if not vector:
+            return []
+        else:
+            begin = self.mem.u64(vector)
+            end = self.mem.u64(vector + self.off('Instance', 'ChildrenEnd'))
+            if end < begin or end - begin > 131072 or (end - begin) % 16:
+                raise MemoryAccessError(ui_source('invalid_child_list'))
+            else:
+                raw = self.mem.read(begin, end - begin) if end > begin else b''
+                return [Instance(self.mem, struct.unpack_from('<Q', raw, i)[0], self.table) for i in range(0, len(raw), 16) if struct.unpack_from('<Q', raw, i)[0]]
+    def child_by_name(self, name):
+        for child in self.children():
+            try:
+                if child.name == name:
+                    return child
+            except MemoryAccessError:
+                pass
+        return None
+    def child_by_class(self, name):
+        for child in self.children():
+            try:
+                if child.class_name == name:
+                    return child
+            except MemoryAccessError:
+                pass
+        return None
+    def position(self):
+        primitive = self.mem.u64(self.address + self.off('BasePart', 'Primitive'))
+        return self.mem.vec3(primitive + self.off('Primitive', 'Position'))
+def _experience_model(mem, base, table):
+    # irreducible cflow, using cdg fallback
+    """Some clients keep the LuaApp model in the public fake-model slot.\n\n    Inspect only references in bounded, active scheduler job objects. A model\n    must have a nonzero game/place and a real local Player to be accepted.\n    No signatures or arbitrary address-space scanning are used.\n    """
+    # ***<module>._experience_model: Failure: Compilation Error
+    now = time.monotonic()
+    cached = getattr(mem, '_experience_cache', None)
+    if cached and now - cached[0] < 0.5:
+        if mem.u64(cached[1] + table.off('DataModel', 'GameId')) and mem.u64(cached[1] + table.off('DataModel', 'PlaceId')):
+            return Instance(mem, cached[1], table)
+        scheduler = mem.u64(base + table.off('TaskScheduler', 'Pointer'))
+        begin = mem.u64(scheduler + table.off('TaskScheduler', 'JobStart'))
+        end = mem.u64(scheduler + table.off('TaskScheduler', 'JobEnd'))
+        if not begin or not 0 <= end - begin <= 32768 or (end - begin) % 16:
+            return
+                        jobs = mem.read(begin, end - begin)
+                        models = {}
+                        seen = set()
+                        cancel = getattr(mem, 'cancelled', None)
+                        for offset in range(0, len(jobs), 16):
+                                if cancel is not None and cancel.is_set():
+                                    return
+                                else:
+                                    job = struct.unpack_from('<Q', jobs, offset)[0]
+                                    name = mem.string(job + table.off('TaskScheduler', 'JobName'))
+                                    if name not in ['PreRenderJob', 'RenderJob', 'WaitingHybridScriptsJob']:
+                                        continue
+                                        raw = mem.read(job, 1024)
+                                            for field in range(0, len(raw), 8):
+                                                    address = struct.unpack_from('<Q', raw, field)[0]
+                                                    if not 65536 < address < 140733193388032 or address in seen:
+                                                        continue
+                                                    else:
+                                                        seen.add(address)
+                                                        node = Instance(mem, address, table)
+                                                        klass = node.class_name
+                                                        if klass == 'ScriptContext':
+                                                            address = mem.u64(address + table.off('Instance', 'Parent'))
+                                                            node = Instance(mem, address, table)
+                                                            if klass != 'DataModel':
+                                                                continue
+                                                                if node.class_name != 'DataModel':
+                                                                    continue
+                                                                    game = mem.u64(address + table.off('DataModel', 'GameId'))
+                                                                    place = mem.u64(address + table.off('DataModel', 'PlaceId'))
+                                                                    if not game or not place:
+                                                                            continue
+                                                                            players = node.child_by_class('Players')
+                                                                            if players:
+                                                                                if not mem.u64(players.address + table.off('Player', 'LocalPlayer')):
+                                                                                    continue
+                                                                                    models[address] = node
+                                if len(models) > 1:
+                                    raise MemoryAccessError(ui_source('there_are_several_active_games_wait_for_the_server_change_to_finish'))
+                                if models:
+                                    model = next(iter(models.values()))
+                                    mem._experience_cache = (now, model.address)
+                                    return model
+                                    return None
+                except (MemoryAccessError, ValueError, KeyError):
+                        pass
+                                            except (MemoryAccessError, ValueError):
+                                                    pass
+                                                                                        except (MemoryAccessError, ValueError):
+                                                                                                pass
+                    except (KeyError, AttributeError):
+                            return
+def get_data_model(mem, base, table):
+    # irreducible cflow, using cdg fallback
+    # ***<module>.get_data_model: Failure: Compilation Error
+    primary = None
+    fake = mem.u64(base + table.off('FakeDataModel', 'Pointer'))
+    if 65536 <= fake < 140733193388032:
+        dm = mem.u64(fake + table.off('FakeDataModel', 'RealDataModel'))
+        if 65536 <= dm < 140733193388032:
+            node = Instance(mem, dm, table)
+            if node.class_name == 'DataModel':
+                game = mem.u64(dm + table.off('DataModel', 'GameId'))
+                primary = node
+                if game:
+                    mem._data_model_source = 'primary'
+                    return primary
+                try:
+                    experience = _experience_model(mem, base, table)
+                except (MemoryAccessError, KeyError, ValueError) as exc:
+                    if isinstance(exc, MemoryAccessError) and ui_source('multiple_games') in str(exc):
+                        raise
+                    else:
+                        experience = None
+                if experience:
+                    mem._data_model_source = 'scheduler'
+                    return experience
+                else:
+                    if primary:
+                        mem._data_model_source = 'primary'
+                        return primary
+                    else:
+                        mem._data_model_source = 'unavailable'
+                        raise MemoryAccessError(ui_source('waiting_for_the_roblox_game_to_load_reactivate_the_function_when_it_'))
+        except (MemoryAccessError, KeyError, ValueError):
+                pass
+@dataclass
+class PlayerRecord:
+    address: int
+    name: str
+    team: int
+    is_local: bool
+    alive: bool
+    bones: dict
+    character_address: int = 0
+@dataclass
+class ViewMatrix:
+    values: tuple
+    width: float
+    height: float
+    @property
+    def center(self):
+        return (self.width / 2, self.height / 2)
+@dataclass
+class MapState:
+    camera_address: int
+    camera_pos: tuple
+    matrix: ViewMatrix
+    records: list
+    local_team: int
+    data_model_address: int = 0
+@dataclass
+class ScreenPoint:
+    x: float
+    y: float
+    visible: bool
+@dataclass
+class TargetCandidate:
+    record: PlayerRecord
+    bone_world: tuple
+    screen_distance: float
+    world_distance: float
+def bone_position(record, bone):
+    return record.bones.get(bone)
+def project(state, point):
+    m = state.matrix.values
+    x, y, z = point
+    clip_x = m[0] * x + m[1] * y + m[2] * z + m[3]
+    clip_y = m[4] * x + m[5] * y + m[6] * z + m[7]
+    clip_w = m[12] * x + m[13] * y + m[14] * z + m[15]
+    if not math.isfinite(clip_w) or clip_w <= 0.001:
+        return ScreenPoint(0, 0, False)
+    else:
+        px = (1 + clip_x / clip_w) * state.matrix.width * 0.5
+        py = (1 - clip_y / clip_w) * state.matrix.height * 0.5
+        return ScreenPoint(px, py, math.isfinite(px) and math.isfinite(py) and (0 <= px <= state.matrix.width) and (0 <= py <= state.matrix.height))
+def candidates_for(state, bone, fov, team_check, prediction_speed, gravity, allies=()):
+    result = []
+    for record in state.records:
+        if record.is_local or not record.alive or record.name.lower() in allies:
+            continue
+        else:
+            if team_check and state.local_team and (record.team == state.local_team):
+                        continue
+            point = bone_position(record, bone)
+            if point is None:
+                continue
+            else:
+                screen = project(state, point)
+                distance = math.dist(point, state.camera_pos)
+                screen_distance = math.hypot(screen.x - state.matrix.center[0], screen.y - state.matrix.center[1])
+                if screen.visible and screen_distance <= fov:
+                        result.append(TargetCandidate(record, point, screen_distance, distance))
+    return result
+def pick_target(candidates, priority):
+    return min(candidates, key=lambda c: c.world_distance if priority == 'distance' else c.screen_distance)
+def read_camera_matrix(mem, base, table, width, height, camera=None):
+    # ***<module>.read_camera_matrix: Failure: Compilation Error
+    if all((table.values.get('VisualEngine', {}).get(n) for n in ('Pointer', 'ViewMatrix'))):
+        visual = mem.u64(base + table.off('VisualEngine', 'Pointer'))
+        matrix = struct.unpack('<16f', mem.read(visual + table.off('VisualEngine', 'ViewMatrix'), 64))
+        if not all((math.isfinite(v) for v in matrix)) or not any((abs(v) > 0.001 for v in matrix)):
+            raise MemoryAccessError(ui_source('invalid_camera_matrix'))
+        else:
+            return matrix
+    else:
+        if width <= 0 or height <= 0:
+            raise MemoryAccessError(ui_source('waiting_for_the_roblox_window'))
+        else:
+            if camera is None:
+                dm = get_data_model(mem, base, table)
+                workspace = dm.child_by_class('Workspace')
+                if not workspace:
+                    raise MemoryAccessError(ui_source('waiting_workspace'))
+                else:
+                    camera = mem.u64(workspace.address + table.off('Workspace', 'CurrentCamera'))
+            rotation = struct.unpack('<9f', mem.read(camera + table.off('Camera', 'Rotation'), 36))
+            position = mem.vec3(camera + table.off('Camera', 'Position'))
+            fov = mem.f32(camera + table.off('Camera', 'FieldOfView'))
+            right = rotation[0::3]
+            up = rotation[1::3]
+            forward = tuple((-x for x in rotation[2::3]))
+            assert all((math.isfinite(v) for v in rotation)) and 0.01 < fov < 3.13 or any((a * b for x, y in ((right, up), (right, forward), (up, forward))) > 0.03 for a, b in ((right, up), (right, forward), (up, forward))) or any((a * b for a, b in ((right, up), (right, forward), (up, forward)))) or any((a * b for a, b in ((right, up), (right, forward), (up, forward)))) or any((a * b for a, b in ((right, up), (right, forward), (up, forward)
+                raise MemoryAccessError(ui_source('waiting_for_a_valid_camera'))
+            else:
+                sy = 1 / math.tan(fov / 2)
+                sx = sy * height / width
+                def row(axis, scale):
+                    # ***<module>.read_camera_matrix.row: Failure detected at line number 206 and instruction offset 36: Different bytecode
+                    scaled = tuple((v * scale for v in axis))
+                    return (*scaled, -sum((a * b for a, b in zip(scaled, position))))
+                near, far = (0.1, 100000.0)
+                depth = list(row(forward, far / (far - near)))
+                depth[3] -= near * far / (far - near)
+                return (*row(right, sx), *row(up, sy), *depth, *row(forward, 1))
+def snapshot(mem, base, table, width, height, include_root=False):
+    # ***<module>.snapshot: Failure: Different control flow
+    if width <= 0 or height <= 0:
+        raise MemoryAccessError(ui_source('waiting_for_the_roblox_window'))
+    else:
+        dm = get_data_model(mem, base, table)
+        players = dm.child_by_class('Players') or dm.child_by_name('Players')
+        workspace = dm.child_by_class('Workspace') or dm.child_by_name('Workspace')
+        if not players or not workspace:
+            raise MemoryAccessError(ui_source('roblox_services_are_not_ready_yet'))
+        else:
+            local = mem.u64(players.address + table.off('Player', 'LocalPlayer'))
+            camera = mem.u64(workspace.address + table.off('Workspace', 'CurrentCamera'))
+            if not camera:
+                raise MemoryAccessError(ui_source('camera_not_available'))
+            else:
+                now = time.monotonic()
+                cache = getattr(mem, '_snapshot_cache', {})
+                next_cache = {}
+                records = []
+                local_team = 0
+                for player in players.children():
+                    try:
+                        if player.class_name != 'Player':
+                            continue
+                        else:
+                            name = player.name
+                            team = mem.u64(player.address + table.off('Player', 'Team'))
+                            if player.address == local:
+                                local_team = team
+                            model = mem.u64(player.address + table.off('Player', 'ModelInstance'))
+                            if not model:
+                                continue
+                            else:
+                                key = (dm.address, player.address, model)
+                                cached = cache.get(key)
+                                if cached is None or now >= cached[0]:
+                                    human = 0
+                                    parts = {}
+                                    for child in Instance(mem, model, table).children():
+                                        try:
+                                            if child.class_name == 'Humanoid':
+                                                human = child.address
+                                            else:
+                                                if child.name in ('Head', 'HumanoidRootPart', 'UpperTorso', ui_source('torso')):
+                                                    parts[child.name] = child.address
+                                        except (MemoryAccessError, ValueError):
+                                            pass
+                                        else:
+                                            pass
+                                    cached = (now + 0.3, human, parts)
+                                _, human, parts = cached
+                                if human:
+                                    health = mem.f32(human + table.off('Humanoid', 'Health'))
+                                    bones = {}
+                                    requested = ('Head', 'HumanoidRootPart') if include_root else ('Head',)
+                                    for bone in requested:
+                                        address = parts.get(bone)
+                                        if not address:
+                                            address = parts.get('UpperTorso') or parts.get(ui_source('torso')) or parts.get('HumanoidRootPart')
+                                        if address:
+                                            point = Instance(mem, address, table).position()
+                                            if all((math.isfinite(v) for v in point)):
+                                                bones[bone] = point
+                                    if not bones or mem.u64(player.address + table.off('Player', 'ModelInstance')) != model:
+                                        continue
+                                    else:
+                                        next_cache[key] = cached
+                                        records.append(PlayerRecord(player.address, name, team, player.address == local, math.isfinite(health) and health > 0, bones, model))
+                    except (MemoryAccessError, ValueError):
+                        pass
+                mem._snapshot_cache = next_cache
+                if mem.u64(workspace.address + table.off('Workspace', 'CurrentCamera')) != camera:
+                    raise MemoryAccessError(ui_source('camera_changed_during_capture'))
+                else:
+                    matrix = read_camera_matrix(mem, base, table, width, height, camera)
+                    camera_pos = mem.vec3(camera + table.off('Camera', 'Position'))
+                    return MapState(camera, camera_pos, ViewMatrix(matrix, width, height), records, local_team, dm.address)
